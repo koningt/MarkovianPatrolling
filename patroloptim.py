@@ -9,200 +9,197 @@ DEFAULT_DEVICE = torch.device("cpu")
 LOSS_FUNCTION_TYPE = Callable[
     [
         int,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
         int,
-        int,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
     ],
     torch.Tensor,
 ]
 
 
-def intercept_prob_direct(
-    timesteps: int,
+def compute_matrix_powers(matrix: torch.Tensor, max_power: int) -> list[torch.Tensor]:
+    """_summary_
+
+    Args:
+        matrix (torch.Tensor): _description_
+        max_power (int): _description_
+
+    Raises:
+        RuntimeError: _description_
+        RuntimeError: _description_
+        RuntimeError: _description_
+
+    Returns:
+        list[torch.Tensor]: _description_
+    """
+    if max_power < 0:
+        raise RuntimeError("powers needs to be >= 1")
+
+    matrix_shape = matrix.shape
+    if len(matrix_shape) != 2:
+        raise RuntimeError("input matrix must have dimension 2")
+
+    if matrix_shape[0] != matrix_shape[1]:
+        raise RuntimeError("input matrix must be square")
+
+    matrix_powers = [torch.eye(matrix_shape[0], device=matrix.device), matrix]
+    for _ in range(1, max_power):
+        matrix_powers.append(matrix_powers[-1] @ matrix)
+
+    return matrix_powers
+
+
+def construct_window_probabilities(
+    d_p: int,
+    d_a: int,
+    kappa: torch.Tensor,
     Q: torch.Tensor,
-    start: torch.Tensor,
-    attack: torch.Tensor,
-    id: torch.Tensor,
-    Id: torch.Tensor,
-    X2: torch.Tensor,
-    attack_duration: int,
-    size: int,
+) -> torch.Tensor:
+    max_power = max(d_p - d_a, d_a)
+    Q_powers = compute_matrix_powers(Q, max_power)
+    Q_sigma = torch.hstack(Q_powers[:d_a])
+
+    # Adjust Z based on powers
+    Z = torch.eye(Q.shape[0] * d_a, device=Q.device)
+    for i in range(1, d_a):
+        Qi_D = (torch.diagonal(Q_powers[i])).repeat(d_a - i)
+        Z = torch.diagonal_scatter(Z, Qi_D, Q.shape[0] * i)
+
+    # Solve for A and compute P
+    P_sigma = torch.linalg.solve_triangular(
+        Z, Q_sigma, upper=True, left=False, unitriangular=True
+    )
+    P_da = P_sigma.view(Q.shape[0], d_a, Q.shape[0]).sum(1)
+    Q_t = torch.stack([Q_powers[i] for i in range(d_p - d_a + 1)])
+
+    # return torch.matmul(torch.matmul(kappa.unsqueeze(0), Q_t), P_da)
+    return kappa.unsqueeze(0) @ Q_t @ P_da
+
+
+def interception_probability(
+    d_p: int,
+    d_a: int,
+    Q: torch.Tensor,
+    kappa: torch.Tensor,
+    Y: torch.Tensor,
 ) -> torch.Tensor:
     """
     Calculates the interception probability for a patrolling game with:
     - Markov transition matrix:     Q
-    - Starting position:            start
-    - Attacker's strategy:          attack
-    - Number of time steps:         timesteps
-    - Attack duration:              attack_duration
-    - Number of nodes:              size
+    - Starting position:            kappa
+    - Attacker's strategy:          Y
+    - Number of time steps:         d_p
+    - Attack duration:              d_a
+    - Number of nodes:              n
 
     All operations work with the PyTorch autograd framework, so the output is
     differentiable with respect to the input tensors.
     """
-    # Precompute powers of Q
-    max_power = max(timesteps - attack_duration, attack_duration)
-    powers = [id, Q]
-    for _ in range(1, max_power):
-        powers.append(powers[-1] @ Q)
-    B = torch.hstack(powers[:attack_duration])
+    window_probabilities = construct_window_probabilities(d_p, d_a, kappa, Q)
 
-    # Adjust X2 based on powers
-    for i in range(1, attack_duration):
-        vec = (torch.diagonal(powers[i])).repeat(attack_duration - i)
-        X2 = torch.diagonal_scatter(X2, vec, size * i)
-
-    # Solve for A and compute P
-    A = torch.linalg.solve_triangular(X2, B, upper=True, left=False, unitriangular=True)
-    P = A @ Id
-
-    # Faster calculation of intercept_prob using batch operations
-    stacked_powers = torch.stack(
-        [powers[i] for i in range(timesteps - attack_duration + 1)]
-    )
-    stacked_attack = torch.stack(
-        [attack[i] for i in range(timesteps - attack_duration + 1)]
-    )
-
-    # Perform batch matrix multiplication and sum for intercept probability
-    intermediate_result = torch.matmul(
-        torch.matmul(start.unsqueeze(0), stacked_powers), P
-    )
-    final_result = torch.matmul(intermediate_result, stacked_attack.unsqueeze(-1))
-    intercept_prob = final_result.sum()
-
-    return intercept_prob
+    # return torch.matmul(window_probabilities, Y[: d_p - d_a + 1].unsqueeze(-1)).sum()
+    return (window_probabilities @ Y[: d_p - d_a + 1].unsqueeze(-1)).sum()
 
 
-def min_visit(
-    timesteps: int,
+def min_visit_probability(
+    d_p: int,
+    d_a: int,
     Q: torch.Tensor,
-    start: torch.Tensor,
-    attack: torch.Tensor,
-    id: torch.Tensor,
-    Id: torch.Tensor,
-    X2: torch.Tensor,
-    attack_duration: int,
-    size: int,
+    kappa: torch.Tensor,
 ) -> torch.Tensor:
     """
     Calculates the lowest visit probability over all vertices for all
-    attack_duration sized intervals.
+    d_a sized intervals.
     - Markov transition matrix:     Q
-    - Starting position:            start
-    - Attacker's strategy:          attack
-    - Number of time steps:         timesteps
-    - Attack duration:              attack_duration
-    - Number of nodes:              size
+    - Starting position:            kappa
+    - Attacker's strategy:          Y
+    - Number of time steps:         d_p
+    - Attack duration:              d_a
+    - Number of nodes:              n
 
     All operations work with the PyTorch autograd framework, so the output is
     differentiable with respect to the input tensors.
 
     The attack duration is the total number of time steps it takes. So, if
-    attack_duration=1, the patroller takes 0 steps during the attack (can only
+    d_a=1, the patroller takes 0 steps during the attack (can only
     intercept at the starting position).
     """
-    max_power = max(timesteps - attack_duration, attack_duration)
-    powers = [id, Q]
-    for _ in range(1, max_power):
-        powers.append(powers[-1] @ Q)
-    B = torch.hstack(powers[:attack_duration])
+    window_probabilities = construct_window_probabilities(d_p, d_a, kappa, Q)
 
-    for i in range(1, attack_duration):
-        vec = (torch.diagonal(powers[i])).repeat(attack_duration - i)
-        X2 = torch.diagonal_scatter(X2, vec, size * i)
-
-    A = torch.linalg.solve_triangular(X2, B, upper=True, left=False, unitriangular=True)
-    P = A @ Id
-
-    stacked_powers = torch.stack(
-        [powers[i] for i in range(timesteps - attack_duration + 1)]
-    )
-    batch_result = torch.matmul(torch.matmul(start.unsqueeze(0), stacked_powers), P)
-    min_visits = torch.min(batch_result, dim=1).values
-
-    return torch.min(min_visits)
+    return window_probabilities.min()
 
 
-def get_hook(A):
+def get_hook(tensor):
     def hook(grad):
-        return grad * A  # Only keep gradients where A is non-zero
+        return grad * tensor  # Only keep gradients where A is non-zero
 
     return hook
 
 
 def optimize_gameBOTH(
-    graph: nx.Graph,
-    timesteps: int,
-    attack_duration: int,
+    G: nx.Graph,
+    d_p: int,
+    d_a: int,
     iterations: int = 10000,
     device: torch.device = DEFAULT_DEVICE,
 ):
-    size = graph.number_of_nodes()
-    adj = torch.tensor(
-        nx.adjacency_matrix(graph).todense(), dtype=torch.float32, device=device
+    n = G.number_of_nodes()
+    A = torch.tensor(
+        nx.adjacency_matrix(G).todense(), dtype=torch.float32, device=device
     )
-    adj.fill_diagonal_(1.0)
-    adj.requires_grad = True
+    A.fill_diagonal_(1.0)
+    A.requires_grad = True
 
-    mask = adj == 1
+    edge_mask = A != 0
 
     # Initialize variables
-    start = torch.tensor(
-        [1.0 for _ in range(size)],
+    kappa = torch.tensor(
+        [1.0 for _ in range(n)],
         requires_grad=True,
         dtype=torch.float32,
         device=device,
     )
 
-    step = torch.tensor(
-        [[1.0 for _ in range(size)] for _ in range(size)],
+    Q_logits = torch.tensor(
+        [[1.0 for _ in range(n)] for _ in range(n)],
         dtype=torch.float32,
         device=device,
     )
-    step[~mask] = -float("inf")
-    step.requires_grad = True
-    step.register_hook(get_hook(mask))
+    Q_logits[~edge_mask] = -float("inf")
+    Q_logits.requires_grad = True
+    Q_logits.register_hook(get_hook(edge_mask))
 
-    attack = torch.tensor(
-        [[1.0 for _ in range(size)] for _ in range(timesteps - attack_duration + 1)],
+    Y = torch.tensor(
+        [[1.0 for _ in range(n)] for _ in range(d_p - d_a + 1)],
         requires_grad=True,
         dtype=torch.float32,
         device=device,
     )
 
-    id = torch.eye(size, dtype=torch.float32, device=device)
-    Idcon = id.repeat(attack_duration, 1)
-    X2 = torch.eye(size * attack_duration, device=device)
+    # I_n = torch.eye(n, dtype=torch.float32, device=device)
+    # I_sigma = I_n.repeat(d_a, 1)
+    # Z = torch.eye(n * d_a, device=device)
 
     # Define optimizer
-    optimizer = optim.NAdam([start, step, attack], lr=0.0003)
+    optimizer = optim.NAdam([kappa, Q_logits, Y], lr=0.0003)
 
     # Perform gradient descent
     for i in range(iterations):
-        start_prob = F.softmax(start, dim=0)
-        step_prob = F.softmax(step, dim=1)
+        kappa = F.softmax(kappa, dim=0)
+        Q = F.softmax(Q_logits, dim=1)
 
-        attack_flattened = attack.view(-1)
+        attack_flattened = Y.view(-1)
         attack_softmax = F.softmax(attack_flattened, dim=0)
-        attack_prob = attack_softmax.view(attack.size())
+        attack_prob = attack_softmax.view(Y.size())
 
         # Compute function f()
-        output = intercept_prob_direct(
-            timesteps,
-            step_prob,
-            start_prob,
+        output = interception_probability(
+            d_p,
+            d_a,
+            Q,
+            kappa,
             attack_prob,
-            id,
-            Idcon,
-            X2,
-            attack_duration,
-            size,
         )
 
         # Backpropagation
@@ -210,8 +207,8 @@ def optimize_gameBOTH(
 
         # Manually negate gradients for defender (for ascent)
         with torch.no_grad():
-            for param in [start, step]:
-                param.grad = -param.grad
+            for param in [kappa, Q_logits]:
+                param.grad = -param.grad  # ty: ignore[unsupported-operator]
 
         optimizer.step()
 
@@ -222,73 +219,71 @@ def optimize_gameBOTH(
         optimizer.zero_grad()
 
     return (
-        F.softmax(start, dim=0).detach(),
-        F.softmax(step, dim=1).detach(),
-        F.softmax(attack.view(-1), dim=0).view(attack.size()).detach(),
+        F.softmax(kappa, dim=0).detach(),
+        F.softmax(Q_logits, dim=1).detach(),
+        F.softmax(Y.view(-1), dim=0).view(Y.size()).detach(),
     )
 
 
 def optimize_gameDEFEND(
-    graph: nx.Graph,
-    timesteps: int,
-    attack_duration: int,
-    attack: torch.Tensor,
+    G: nx.Graph,
+    d_p: int,
+    d_a: int,
+    Y: torch.Tensor,
     loss_func: LOSS_FUNCTION_TYPE,
     iterations: int = 10000,
     device: torch.device = DEFAULT_DEVICE,
     lr: float = 0.05,
 ):
-    size: int = graph.number_of_nodes()
-    adj = torch.tensor(
-        nx.adjacency_matrix(graph).todense(), dtype=torch.float32, device=device
+    n: int = G.number_of_nodes()
+    A = torch.tensor(
+        nx.adjacency_matrix(G).todense(), dtype=torch.float32, device=device
     )
-    adj.fill_diagonal_(1.0)
-    adj.requires_grad = True
+    A.fill_diagonal_(1.0)
+    A.requires_grad = True
 
-    mask = adj == 1
+    edge_mask = A != 0
 
     # Initialize variables
-    start = torch.tensor(
-        [1.0 for _ in range(size)],
+    kappa = torch.tensor(
+        [1.0 for _ in range(n)],
         requires_grad=True,
         dtype=torch.float32,
         device=device,
     )
 
-    step = torch.tensor(
-        [[1.0 for _ in range(size)] for _ in range(size)],
+    Q_logits = torch.tensor(
+        [[1.0 for _ in range(n)] for _ in range(n)],
         dtype=torch.float32,
         device=device,
     )
-    step[~mask] = -float("inf")
-    step.requires_grad = True
-    step.register_hook(get_hook(mask))
+    Q_logits[~edge_mask] = -float("inf")
+    Q_logits.requires_grad = True
+    Q_logits.register_hook(get_hook(edge_mask))
 
-    id = torch.eye(size, dtype=torch.float32, device=device)
-    Idcon = id.repeat(attack_duration, 1)
-    X2 = torch.eye(size * attack_duration, device=device)
+    # I_n = torch.eye(n, dtype=torch.float32, device=device)
+    # I_sigma = I_n.repeat(d_a, 1)
+    # Z = torch.eye(n * d_a, device=device)
 
     # Define optimizer for defender
-    optimizer_defender = optim.NAdam([start, step], lr=lr)
+    optimizer_defender = optim.NAdam([kappa, Q_logits], lr=lr)
 
     for i in range(iterations):  # Adjust number of iterations as needed
-        start_prob = F.softmax(start, dim=0)
-        step_prob = F.softmax(step, dim=1)
+        kappa = F.softmax(kappa, dim=0)
+        Q = F.softmax(Q_logits, dim=1)
 
         # Use provided 'attack' tensor, assuming it's already in the correct
         # shape and softmax applied
-        attack_prob = attack
+        # attack_prob = Y
 
         output = -loss_func(
-            timesteps,
-            step_prob,
-            start_prob,
-            attack_prob,
-            id,
-            Idcon,
-            X2,
-            attack_duration,
-            size,
+            d_p,
+            d_a,
+            Q,
+            kappa,
+            Y,
+            # I_n,
+            # I_sigma,
         )
 
         # Backpropagation
@@ -303,43 +298,41 @@ def optimize_gameDEFEND(
 
         optimizer_defender.zero_grad()
 
-    return F.softmax(start, dim=0).detach(), F.softmax(step, dim=1).detach()
+    return F.softmax(kappa, dim=0).detach(), F.softmax(Q_logits, dim=1).detach()
 
 
 def optimize_gameATTACK(
-    graph: nx.graph,
-    timesteps: int,
-    attack_duration: int,
-    start: torch.Tensor,
-    step: torch.Tensor,
+    G: nx.Graph,
+    d_p: int,
+    d_a: int,
+    kappa: torch.Tensor,
+    Q_logits: torch.Tensor,
     iterations: int = 10000,
     device: torch.device = DEFAULT_DEVICE,
 ):
-    size = graph.number_of_nodes()
+    n = G.number_of_nodes()
 
     # Initialize 'attack' variable
-    attack = torch.tensor(
-        [[1.0 for _ in range(size)] for _ in range(timesteps - attack_duration + 1)],
+    Y = torch.tensor(
+        [[1.0 for _ in range(n)] for _ in range(d_p - d_a + 1)],
         requires_grad=True,
         dtype=torch.float32,
         device=device,
     )
-    attack_flattened = attack.view(-1)
+    attack_flattened = Y.view(-1)
     attack_softmax = F.softmax(attack_flattened, dim=0)
-    attack_prob = attack_softmax.view(attack.size())
+    Y = attack_softmax.view(Y.size())
 
-    id = torch.eye(size, dtype=torch.float32, device=device)
-    Idcon = id.repeat(attack_duration, 1)
-    X2 = torch.eye(size * attack_duration, device=device)
+    # I_n = torch.eye(n, dtype=torch.float32, device=device)
+    # I_sigma = I_n.repeat(d_a, 1)
+    # Z = torch.eye(n * d_a, device=device)
 
     # Define optimizer for attacker
-    optimizer_attacker = optim.NAdam([attack], lr=0.005)
+    optimizer_attacker = optim.NAdam([Y], lr=0.005)
 
     for i in range(iterations):  # Adjust number of iterations as needed
         # Compute function f()
-        output = intercept_prob_direct(
-            timesteps, step, start, attack_prob, id, Idcon, X2, attack_duration, size
-        )
+        output = interception_probability(d_p, d_a, Q_logits, kappa, Y)
 
         # Backpropagation
         output.backward()
@@ -353,8 +346,8 @@ def optimize_gameATTACK(
 
         optimizer_attacker.zero_grad()
 
-        attack_flattened = attack.view(-1)
+        attack_flattened = Y.view(-1)
         attack_softmax = F.softmax(attack_flattened, dim=0)
-        attack_prob = attack_softmax.view(attack.size())
+        Y = attack_softmax.view(Y.size())
 
-    return attack_prob.detach()
+    return Y.detach()
