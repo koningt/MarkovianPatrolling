@@ -1,0 +1,11 @@
+[project]
+name = "MarkovianPatrolling"
+version = "0.1.0"
+description = "The supporting code for the BSc thesis 'At a crossroads: optimizing Markovian patrol strategies for perimeter defense'"
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = [
+    "networkx>=3.7",
+    "numpy>=2.5.5",
+    "torch>=2.16.0",
+]
