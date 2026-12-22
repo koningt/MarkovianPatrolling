@@ -178,7 +178,7 @@ class PatrolGame:
             torch.Tensor: Tensor with the same shape as ``mat``, with
             non-negative entries that sum to one.
         """
-        return F.softmax(mat.view(-1)).view(mat.shape)
+        return F.softmax(mat.view(-1), dim=0).view(mat.shape)
 
     def construct_window_probabilities(
         self,
@@ -238,7 +238,8 @@ class PatrolGame:
             torch.Tensor: Scalar tensor with the probability that the attack is
             intercepted. Differentiable with respect to all inputs.
         """
-        # Todo: ensure Y has the correct shape rather than silently truncating
+        if Y.shape != (self.d_p - self.d_a + 1, self.n):
+            raise ValueError("Y must have shape (d_p - d_a + 1, n)")
 
         window_probabilities = self.construct_window_probabilities(kappa, Q)
 
