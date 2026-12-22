@@ -1,3 +1,5 @@
 .venv/
 uv.lock
 cache/
+__pycache__/
+old/
