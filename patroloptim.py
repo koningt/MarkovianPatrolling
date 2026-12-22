@@ -1,4 +1,5 @@
-from collections.abc import Callable
+import logging
+from collections.abc import Callable, Sequence
 from functools import cached_property
 
 import networkx as nx
@@ -6,17 +7,12 @@ import torch
 import torch.nn.functional as F
 from torch import optim
 
+logger = logging.getLogger(__name__)
+
 DEFAULT_DEVICE = torch.device("cpu")
-LOSS_FUNCTION_TYPE = Callable[
-    [
-        int,
-        int,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-    ],
-    torch.Tensor,
-]
+
+# A defender objective maps a patrol strategy (kappa, Q) to a scalar to maximize.
+DefenderObjective = Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
 
 
 def compute_matrix_powers(matrix: torch.Tensor, max_power: int) -> list[torch.Tensor]:
@@ -34,53 +30,58 @@ def compute_matrix_powers(matrix: torch.Tensor, max_power: int) -> list[torch.Te
     Returns:
         list[torch.Tensor]: _description_
     """
-    if max_power < 0:
-        raise RuntimeError("powers needs to be >= 1")
+    if max_power <= 0:
+        raise ValueError("powers needs to be >= 1")
 
     matrix_shape = matrix.shape
     if len(matrix_shape) != 2:
-        raise RuntimeError("input matrix must have dimension 2")
+        raise ValueError("input matrix must have dimension 2")
 
     if matrix_shape[0] != matrix_shape[1]:
-        raise RuntimeError("input matrix must be square")
+        raise ValueError("input matrix must be square")
 
-    matrix_powers = [torch.eye(matrix_shape[0], device=matrix.device), matrix]
+    matrix_powers = [
+        torch.eye(matrix_shape[0], device=matrix.device, dtype=matrix.dtype),
+        matrix,
+    ]
     for _ in range(1, max_power):
         matrix_powers.append(matrix_powers[-1] @ matrix)
 
     return matrix_powers
 
 
-def get_hook(tensor):
-    def hook(grad):
-        return grad * tensor  # Only keep gradients where A is non-zero
-
-    return hook
-
-
 class PatrolGame:
+    """_summary_"""
+
     def __init__(
         self,
         G: nx.Graph,
         d_p: int,
         d_a: int,
         device: torch.device = DEFAULT_DEVICE,
+        dtype: torch.dtype = torch.float32,
     ):
+        if d_p < d_a or d_a <= 0:
+            raise ValueError("1 <= d_a <= d_p must hold")
+
         self.G = G
         self.d_p = d_p
         self.d_a = d_a
         self.device = device
+        self.dtype = dtype
 
     @cached_property
     def adjacency_matrix(self) -> torch.Tensor:
         """Returns the adjacency matrix of the graph G as a PyTorch tensor.
+        The identity matrix is added to allow for self loops (i.e. the patroller remaining
+        in place for two time steps in a row).
 
         Returns:
             _type_: _description_
         """
         A = torch.tensor(
             nx.adjacency_matrix(self.G).todense(),
-            dtype=torch.float32,
+            dtype=self.dtype,
             device=self.device,
         )
         A.fill_diagonal_(1.0)
@@ -88,19 +89,53 @@ class PatrolGame:
 
     @cached_property
     def n(self) -> int:
+        """_summary_
+
+        Returns:
+            int: _description_
+        """
         return self.G.number_of_nodes()
+
+    @cached_property
+    def edge_mask(self) -> torch.Tensor:
+        """_summary_
+
+        Returns:
+            torch.Tensor: _description_
+        """
+        return self.adjacency_matrix != 0
+
+    def _joint_softmax(self, mat: torch.Tensor) -> torch.Tensor:
+        """_summary_
+
+        Args:
+            mat (torch.Tensor): _description_
+
+        Returns:
+            torch.Tensor: _description_
+        """
+        return F.softmax(mat.view(-1)).view(mat.shape)
 
     def construct_window_probabilities(
         self,
         kappa: torch.Tensor,
         Q: torch.Tensor,
     ) -> torch.Tensor:
+        """_summary_
+
+        Args:
+            kappa (torch.Tensor): _description_
+            Q (torch.Tensor): _description_
+
+        Returns:
+            torch.Tensor: _description_
+        """
         max_power = max(self.d_p - self.d_a, self.d_a)
         Q_powers = compute_matrix_powers(Q, max_power)
         Q_sigma = torch.hstack(Q_powers[: self.d_a])
 
         # Adjust Z based on powers
-        Z = torch.eye(Q.shape[0] * self.d_a, device=Q.device)
+        Z = torch.eye(Q.shape[0] * self.d_a, device=self.device, dtype=self.dtype)
         for i in range(1, self.d_a):
             Qi_D = (torch.diagonal(Q_powers[i])).repeat(self.d_a - i)
             Z = torch.diagonal_scatter(Z, Qi_D, Q.shape[0] * i)
@@ -112,225 +147,217 @@ class PatrolGame:
         P_da = P_sigma.view(Q.shape[0], self.d_a, Q.shape[0]).sum(1)
         Q_t = torch.stack([Q_powers[i] for i in range(self.d_p - self.d_a + 1)])
 
-        return kappa.unsqueeze(0) @ Q_t @ P_da
+        # return kappa.unsqueeze(0) @ Q_t @ P_da
+        return (kappa.unsqueeze(0) @ Q_t @ P_da).squeeze(1)
 
     def interception_probability(
         self,
-        Q: torch.Tensor,
         kappa: torch.Tensor,
+        Q: torch.Tensor,
         Y: torch.Tensor,
     ) -> torch.Tensor:
-        """
-        Calculates the interception probability for a patrolling game with:
-        - Markov transition matrix:     Q
-        - Starting position:            kappa
-        - Attacker's strategy:          Y
-        - Number of time steps:         d_p
-        - Attack duration:              d_a
-        - Number of nodes:              n
+        """_summary_
 
-        All operations work with the PyTorch autograd framework, so the output is
-        differentiable with respect to the input tensors.
+        Args:
+            Q (torch.Tensor): _description_
+            kappa (torch.Tensor): _description_
+            Y (torch.Tensor): _description_
+
+        Returns:
+            torch.Tensor: _description_
         """
+        # """
+        # Calculates the interception probability for a patrolling game with:
+        # - Markov transition matrix:     Q
+        # - Starting position:            kappa
+        # - Attacker's strategy:          Y
+        # - Number of time steps:         d_p
+        # - Attack duration:              d_a
+        # - Number of nodes:              n
+
+        # All operations work with the PyTorch autograd framework, so the output is
+        # differentiable with respect to the input tensors.
+        # """
+
+        # Todo: ensure Y has the correct shape rather than silently truncating
+
         window_probabilities = self.construct_window_probabilities(kappa, Q)
 
-        return (window_probabilities @ Y[: self.d_p - self.d_a + 1].unsqueeze(-1)).sum()
+        # return (window_probabilities @ Y[: self.d_p - self.d_a + 1].unsqueeze(-1)).sum()
+        return (window_probabilities * Y[: self.d_p - self.d_a + 1]).sum()
 
     def min_visit_probability(
         self,
-        Q: torch.Tensor,
         kappa: torch.Tensor,
+        Q: torch.Tensor,
     ) -> torch.Tensor:
-        """
-        Calculates the lowest visit probability over all vertices for all
-        d_a sized intervals.
-        - Markov transition matrix:     Q
-        - Starting position:            kappa
-        - Attacker's strategy:          Y
-        - Number of time steps:         d_p
-        - Attack duration:              d_a
-        - Number of nodes:              n
+        """_summary_
 
-        All operations work with the PyTorch autograd framework, so the output is
-        differentiable with respect to the input tensors.
+        Args:
+            Q (torch.Tensor): _description_
+            kappa (torch.Tensor): _description_
+            lr_defender (float, optional): _description_. Defaults to 0.0003.
+            lr_attacker (float, optional): _description_. Defaults to 0.0003.
 
-        The attack duration is the total number of time steps it takes. So, if
-        d_a=1, the patroller takes 0 steps during the attack (can only
-        intercept at the starting position).
+        Returns:
+            torch.Tensor: _description_
         """
+        # """
+        # Calculates the lowest visit probability over all vertices for all
+        # d_a sized intervals.
+        # - Markov transition matrix:     Q
+        # - Starting position:            kappa
+        # - Attacker's strategy:          Y
+        # - Number of time steps:         d_p
+        # - Attack duration:              d_a
+        # - Number of nodes:              n
+
+        # All operations work with the PyTorch autograd framework, so the output is
+        # differentiable with respect to the input tensors.
+
+        # The attack duration is the total number of time steps it takes. So, if
+        # d_a=1, the patroller takes 0 steps during the attack (can only
+        # intercept at the starting position).
+        # """
         window_probabilities = self.construct_window_probabilities(kappa, Q)
 
         return window_probabilities.min()
 
-    def optimize_gameBOTH(
-        self,
-        iterations: int = 10000,
-        device: torch.device = DEFAULT_DEVICE,
-    ):
-        edge_mask = self.adjacency_matrix != 0
+    def initialize_defender(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """_summary_
 
-        # Initialize variables
-        kappa = torch.ones(
+        Returns:
+            tuple[torch.Tensor, torch.Tensor]: _description_
+        """
+        kappa_logits = torch.ones(
             (self.n),
             requires_grad=True,
-            dtype=torch.float32,
-            device=device,
+            dtype=self.dtype,
+            device=self.device,
         )
         Q_logits = torch.ones(
-            (self.n, self.n),
-            dtype=torch.float32,
-            device=device,
+            (self.n, self.n), dtype=self.dtype, device=self.device, requires_grad=True
         )
-        Q_logits[~edge_mask] = -float("inf")
-        Q_logits.requires_grad = True
-        Q_logits.register_hook(get_hook(edge_mask))
+        # Q_logits[~self.edge_mask] = -float("inf")
+        # Q_logits.requires_grad = True
+        # Q_logits.register_hook(get_hook(self.edge_mask))
 
-        Y = torch.ones(
+        return kappa_logits, Q_logits
+
+    def initialize_attacker(self) -> torch.Tensor:
+        """_summary_
+
+        Returns:
+            torch.Tensor: _description_
+        """
+        return torch.ones(
             (self.d_p - self.d_a + 1, self.n),
             requires_grad=True,
-            dtype=torch.float32,
-            device=device,
+            dtype=self.dtype,
+            device=self.device,
         )
 
-        # Define optimizer
-        optimizer = optim.NAdam([kappa, Q_logits, Y], lr=0.0003)
+    def _defender_strategy(
+        self, kappa_logits: torch.Tensor, Q_logits: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Map unconstrained logits to a valid patrol strategy (kappa, Q).
 
-        # Perform gradient descent
-        for i in range(iterations):
-            kappa = F.softmax(kappa, dim=0)
-            Q = F.softmax(Q_logits, dim=1)
+        Non-edges are masked out-of-place, so the parameters stay finite and
+        receive zero gradient on non-edges.
+        """
+        kappa = F.softmax(kappa_logits, dim=0)
+        Q = F.softmax(Q_logits.masked_fill(~self.edge_mask, -torch.inf), dim=1)
+        return kappa, Q
 
-            attack_flattened = Y.view(-1)
-            attack_softmax = F.softmax(attack_flattened, dim=0)
-            attack_prob = attack_softmax.view(Y.size())
-
-            # Compute function f()
-            output = self.interception_probability(
-                Q,
-                kappa,
-                attack_prob,
-            )
-
-            # Backpropagation
-            output.backward()
-
-            # Manually negate gradients for defender (for ascent)
-            with torch.no_grad():
-                for param in [kappa, Q_logits]:
-                    param.grad = -param.grad  # ty: ignore[unsupported-operator]
-
-            optimizer.step()
-
-            # Print progress
-            if i % 100 == 0:
-                print(f"Iteration {i}: f={output.item()}")
-
-            optimizer.zero_grad()
-
-        return (
-            F.softmax(kappa, dim=0).detach(),
-            F.softmax(Q_logits, dim=1).detach(),
-            F.softmax(Y.view(-1), dim=0).view(Y.size()).detach(),
-        )
-
-    def optimize_gameDEFEND(
+    def _run(
         self,
-        Y: torch.Tensor,
-        loss_func: LOSS_FUNCTION_TYPE,
+        optimizers: Sequence[optim.Optimizer],
+        objective_fn: Callable[[], torch.Tensor],
+        iterations: int,
+        log_every: int | None,
+    ) -> None:
+        for step in range(iterations):
+            for optimizer in optimizers:
+                optimizer.zero_grad()
+
+            value = objective_fn()
+            value.backward()
+
+            for optimizer in optimizers:
+                optimizer.step()
+
+            if log_every and step % log_every == 0:
+                logger.info("Iteration %d: objective=%.6g", step, value.item())
+
+    def optimize_nash_heuristic(
+        self,
         iterations: int = 10000,
-        device: torch.device = DEFAULT_DEVICE,
-        lr: float = 0.05,
+        lr_attacker: float = 0.0003,
+        lr_defender: float = 0.0003,
+        log_every: int | None = 100,
     ):
-        edge_mask = self.adjacency_matrix != 0
+        kappa_logits, Q_logits = self.initialize_defender()
+        Y_logits = self.initialize_attacker()
 
-        # Initialize variables
-        kappa = torch.ones(
-            (self.n),
-            requires_grad=True,
-            dtype=torch.float32,
-            device=device,
-        )
-        Q_logits = torch.ones(
-            (self.n, self.n),
-            dtype=torch.float32,
-            device=device,
-        )
-        Q_logits[~edge_mask] = -float("inf")
-        Q_logits.requires_grad = True
-        Q_logits.register_hook(get_hook(edge_mask))
+        optimizers = [
+            optim.NAdam([kappa_logits, Q_logits], lr=lr_defender, maximize=True),
+            optim.NAdam([Y_logits], lr=lr_attacker),
+        ]
 
-        # Define optimizer for defender
-        optimizer_defender = optim.NAdam([kappa, Q_logits], lr=lr)
-
-        for i in range(iterations):  # Adjust number of iterations as needed
-            kappa = F.softmax(kappa, dim=0)
-            Q = F.softmax(Q_logits, dim=1)
-
-            # Use provided 'attack' tensor, assuming it's already in the correct
-            # shape and softmax applied
-            # attack_prob = Y
-
-            output = -loss_func(
-                self.d_p,
-                self.d_a,
-                Q,
-                kappa,
-                Y,
+        def objective() -> torch.Tensor:
+            kappa, Q = self._defender_strategy(kappa_logits, Q_logits)
+            return self.interception_probability(
+                kappa, Q, self._joint_softmax(Y_logits)
             )
 
-            # Backpropagation
-            output.backward()
+        self._run(optimizers, objective, iterations, log_every)
 
-            # Step optimizer
-            optimizer_defender.step()
+        with torch.no_grad():
+            kappa, Q = self._defender_strategy(kappa_logits, Q_logits)
+            return kappa, Q, self._joint_softmax(Y_logits)
 
-            # Print progress
-            if i % 100 == 0:
-                print(f"Iteration {i}: f={-output.item()}")
+    def optimize_defender(
+        self,
+        objective: DefenderObjective,
+        iterations: int = 10000,
+        lr_defender: float = 0.05,
+        log_every: int | None = 100,
+    ):
+        kappa_logits, Q_logits = self.initialize_defender()
+        optimizer_defender = optim.NAdam(
+            [kappa_logits, Q_logits], lr=lr_defender, maximize=True
+        )
 
-            optimizer_defender.zero_grad()
+        self._run(
+            [optimizer_defender],
+            lambda: objective(*self._defender_strategy(kappa_logits, Q_logits)),
+            iterations,
+            log_every,
+        )
 
-        return F.softmax(kappa, dim=0).detach(), F.softmax(Q_logits, dim=1).detach()
+        with torch.no_grad():
+            return self._defender_strategy(kappa_logits, Q_logits)
 
-    def optimize_gameATTACK(
+    def optimize_attacker(
         self,
         kappa: torch.Tensor,
-        Q_logits: torch.Tensor,
+        Q: torch.Tensor,
         iterations: int = 10000,
-        device: torch.device = DEFAULT_DEVICE,
+        lr_attacker: float = 0.005,
+        log_every: int | None = 100,
     ):
-        # Initialize 'attack' variable
-        Y = torch.ones(
-            (self.d_p - self.d_a + 1, self.n),
-            requires_grad=True,
-            dtype=torch.float32,
-            device=device,
+        kappa, Q = kappa.detach(), Q.detach()  # the patrol is fixed here
+        Y_logits = self.initialize_attacker()
+        optimizer_attacker = optim.NAdam([Y_logits], lr=lr_attacker)
+
+        self._run(
+            [optimizer_attacker],
+            lambda: self.interception_probability(
+                kappa, Q, self._joint_softmax(Y_logits)
+            ),
+            iterations,
+            log_every,
         )
-        attack_flattened = Y.view(-1)
-        attack_softmax = F.softmax(attack_flattened, dim=0)
-        Y = attack_softmax.view(Y.size())
 
-        # Define optimizer for attacker
-        optimizer_attacker = optim.NAdam([Y], lr=0.005)
-
-        for i in range(iterations):  # Adjust number of iterations as needed
-            # Compute function f()
-            output = self.interception_probability(Q_logits, kappa, Y)
-
-            # Backpropagation
-            output.backward()
-
-            # Step optimizer
-            optimizer_attacker.step()
-
-            # Print progress
-            if i % 100 == 0:
-                print(f"Iteration {i}: f={output.item()}")
-
-            optimizer_attacker.zero_grad()
-
-            attack_flattened = Y.view(-1)
-            attack_softmax = F.softmax(attack_flattened, dim=0)
-            Y = attack_softmax.view(Y.size())
-
-        return Y.detach()
+        with torch.no_grad():
+            return self._joint_softmax(Y_logits)
