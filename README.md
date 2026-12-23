@@ -1,7 +1,5 @@
 # At a crossroads
 
-<!-- [![tests](assets/tests_badge.svg)](../../actions) -->
-
 Supporting code for the BSc thesis
 [*At a crossroads: optimizing Markovian patrol strategies for perimeter defense*](https://resolver.tudelft.nl/uuid:84b31581-36d8-4665-9310-28e633c47c3e).
 
@@ -14,9 +12,7 @@ Requires Python 3.14 or newer and [UV](https://docs.astral.sh/uv/).
 ```bash
 git clone https://github.com/koningt/MarkovianPatrolling.git
 cd MarkovianPatrolling
-uv venv
-source .venv/bin/activate
-uv pip install -e .
+uv sync
 ```
 
 ## Quick start
