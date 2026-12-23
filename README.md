@@ -73,11 +73,11 @@ Strategies with $d_p = 50$ and $d_a = 5$, after $N$ iterations. From left to rig
 
 ### Tobermory
 
-![Tobermory street map with the patrol visit, attack and interception probability per vertex](https://markovpatrolimg.numericalengineer.com/tobermory.webp)
+![Tobermory street map with the patrol visit, attack and interception probability per vertex](assets/tobermory.webp)
 
 ### Hell's Kitchen
 
-![Hell's Kitchen street map with the patrol visit, attack and interception probability per vertex](https://markovpatrolimg.numericalengineer.com/hells_kitchen.webp)
+![Hell's Kitchen street map with the patrol visit, attack and interception probability per vertex](assets/hells_kitchen.webp)
 
 ## Repository layout
 
@@ -87,6 +87,7 @@ MarkovianPatrolling/
 ├─ pyproject.toml
 ├─ patroloptim.py         # the game and the optimizers
 ├─ usage.py               # example of all strategies
+├─ assets/                # figures for this README
 ├─ tests/
 │  └─ test_patroloptim.py
 └─ example_graphs/
