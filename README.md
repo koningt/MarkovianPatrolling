@@ -23,6 +23,7 @@ uv pip install -e .
 
 ```python
 from patroloptim import PatrolGame
+import networkx as nx
 
 G = nx.Graph(nx.read_graphml("example_graphs/tobermory.graphml").to_undirected())
 game = PatrolGame(G, d_p=50, d_a=5)  # patrol of 50 time steps, attack of 5
@@ -54,7 +55,7 @@ The optimizers return a `StrategyResult` with `kappa`, `Q`, `Y` and the objectiv
 | `Y` | attack distribution **Y** (transposed) | `(d_p - d_a + 1, n)` |
 | `d_p`, `d_a` | patrol and attack duration | |
 
-`plot_strategy.py` draws a strategy on the street map. To download another street network, use OSMnx:
+To download another street network, use OSMnx:
 
 ```python
 import osmnx as ox
