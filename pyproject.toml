@@ -19,3 +19,6 @@ pythonpath = ["."]
 testpaths = [
     "tests",
 ]
+
+[tool.uv]
+package = false

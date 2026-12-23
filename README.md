@@ -9,7 +9,7 @@ A patroller moves through a graph, such as a street network, following a Markov 
 
 ## Installation
 
-Requires Python 3.10 or newer and [UV](https://docs.astral.sh/uv/).
+Requires Python 3.14 or newer and [UV](https://docs.astral.sh/uv/).
 
 ```bash
 git clone https://github.com/koningt/MarkovianPatrolling.git
@@ -23,15 +23,12 @@ uv pip install -e .
 
 ```python
 from patroloptim import PatrolGame
-from plot_strategy import load_street_network, plot_strategy
 
-streets, G = load_street_network("example_graphs/tobermory.graphml")
+G = nx.Graph(nx.read_graphml("example_graphs/tobermory.graphml").to_undirected())
 game = PatrolGame(G, d_p=50, d_a=5)  # patrol of 50 time steps, attack of 5
 
 result = game.optimize_nash_heuristic(iterations=20_000)
 print(game.interception_probability(result.kappa, result.Q, result.Y))
-
-plot_strategy(streets, game, result, path="tobermory.png")
 ```
 
 See `usage.py` for the other strategies.
